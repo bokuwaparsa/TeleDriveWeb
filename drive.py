@@ -71,11 +71,12 @@ class DriveService:
     """One live drive = one bot token bound to one storage channel."""
 
     def __init__(self, data_dir: Path, token: str, channel_id: int,
-                 owner_id: Optional[int]):
+                 owner_id: Optional[int], db_name: str = "index"):
         self.data_dir = Path(data_dir)
         self.token = token
         self.channel_id = int(channel_id)
         self.owner_id = int(owner_id) if owner_id else None
+        self.db_name = db_name  # per-user index file (multi-user registry)
         self.client = TelegramClient(token)
         self.bot_username: Optional[str] = None
         self.channel_title: Optional[str] = None
@@ -88,6 +89,11 @@ class DriveService:
         self._cleaner: Optional[asyncio.Task] = None
         self.closed = False
 
+    @property
+    def busy(self) -> bool:
+        """True while uploads are in flight (blocks idle reaping)."""
+        return bool(self._uploads)
+
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         """Verify credentials and pull the pinned index (read-only)."""
@@ -96,7 +102,7 @@ class DriveService:
         chat = await self.client.get_chat(self.channel_id)
         self.channel_title = chat.get("title") or str(self.channel_id)
 
-        db_path = self.data_dir / "index.db"
+        db_path = self.data_dir / f"{self.db_name}.db"
         for suffix in ("", "-wal", "-shm"):
             stale = Path(str(db_path) + suffix)
             if stale.exists():

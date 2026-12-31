@@ -45,6 +45,7 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   filePlus: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M12 18v-6"/><path d="M9 15h6"/>',
   info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  expand: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
 };
 
 function svg(name, cls) {
@@ -132,6 +133,7 @@ const STR = {
     lang_title: "Language",
     shares_btn: "Share links", refresh_btn: "Refresh",
     show_token: "Show token",
+    fullscreen: "Fullscreen", fullscreen_exit: "Exit fullscreen",
   },
   fa: {
     login_subtitle: "پنل مدیریت درایو تلگرامی شما",
@@ -209,6 +211,7 @@ const STR = {
     lang_title: "زبان",
     shares_btn: "لینک‌های اشتراکی", refresh_btn: "به‌روزرسانی",
     show_token: "نمایش توکن",
+    fullscreen: "تمام‌صفحه", fullscreen_exit: "خروج از تمام‌صفحه",
   },
 };
 
@@ -638,6 +641,19 @@ function renderList() {
         if (e.target.closest(".row-actions")) return;
         loadList(entryPath(entry), true);
       });
+    } else if (previewKind(entry) && !entry.encrypted) {
+      // double-click (or double-tap) opens the live preview
+      row.addEventListener("dblclick", (e) => {
+        if (e.target.closest(".row-actions")) return;
+        openPreview(entry);
+      });
+      row.title = "";
+      row.addEventListener("click", ((last) => (e) => {
+        if (e.target.closest(".row-actions")) return;
+        const now = Date.now();
+        if (now - last < 350) { last = 0; openPreview(entry); }
+        else last = now;
+      })(0));
     }
     row.append(icon, mid, size, actions);
     listEl.appendChild(row);
@@ -774,7 +790,6 @@ async function openPreview(entry) {
       msg.innerHTML = svg("file", "lg");
       msg.appendChild(el("p", null, t("empty_file")));
       box.appendChild(msg);
-      body.appendChild(box);
       body.appendChild(actions);
       return;
     }
@@ -782,6 +797,28 @@ async function openPreview(entry) {
     const area = el("div", "preview-area");
     body.appendChild(area);
     body.appendChild(actions);
+
+    // fullscreen button (video/pdf/images/text alike)
+    const fs = el("button", "btn ghost");
+    fs.innerHTML = svg("expand") + "<span></span>";
+    $("span", fs).textContent = t("fullscreen");
+    fs.addEventListener("click", async () => {
+      const v = area.querySelector("video");
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+        } else if (v && v.webkitEnterFullscreen && !document.documentElement.requestFullscreen) {
+          v.webkitEnterFullscreen();          // iOS Safari
+        } else if (area.requestFullscreen) {
+          await area.requestFullscreen();
+        }
+      } catch { /* fullscreen unsupported */ }
+    });
+    actions.appendChild(fs);
+    document.addEventListener("fullscreenchange", () => {
+      $("span", fs).textContent = document.fullscreenElement
+        ? t("fullscreen_exit") : t("fullscreen");
+    });
 
     if (kind === "text") {
       if ((entry.size || 0) > 2 * 1024 * 1024) {
@@ -808,6 +845,7 @@ async function openPreview(entry) {
       const v = el("video");
       v.controls = true;
       v.preload = "metadata";
+      v.playsInline = true;
       v.src = rawUrl(path);
       area.appendChild(v);
       return;

@@ -1,22 +1,26 @@
-"""TeleDriveWeb — secure web panel for a TeleBotDrive storage channel.
+"""TeleDriveWeb — secure multi-user web panel for TeleBotDrive channels.
 
 Security model
 --------------
-* The credentials entered at login ARE the authentication (single-tenant
-  admin panel). They are verified against the Telegram Bot API before any
-  session is issued; nothing is ever posted to the channel.
-* The session lives in an AES-256-GCM encrypted, HttpOnly, SameSite=Lax,
-  Secure cookie (30 days, sliding). The key is generated on first run and
-  kept in the data dir. Sessions carry a jti so logout revokes the cookie
-  server-side too.
-* All mutating API calls require a CSRF token bound to the session and
-  pass an Origin check. Login is rate-limited per IP.
+* Every login creates a session cookie whose encrypted payload carries that
+  user's own credentials; every request resolves the drive FROM the session,
+  so two users logged in at the same time each see only their own drive.
+* Drives are keyed by credentials in a registry (one bot connection per
+  user), never global. Idle drives are reaped; credentials persist
+  (encrypted at rest) so public share links keep working after restarts.
+* Sessions are AES-256-GCM encrypted, HttpOnly, SameSite=Lax, Secure cookies
+  (30 days, sliding) with per-session jti revocation on logout.
+* All mutating API calls require a CSRF token bound to the session and pass
+  an Origin check. Login is rate-limited per IP.
+* Share links are created and listed per user; public /s/<token> URLs work
+  for anyone with the link, resolved against the owning user's drive.
 * Strict security headers (CSP without inline scripts, nosniff, DENY
   framing, no referrer). Tokens are scrubbed from logs.
 """
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +29,7 @@ import sys
 import time
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 from urllib.parse import quote, urlsplit
 
 from aiohttp import web
@@ -48,11 +52,14 @@ DATA_DIR = Path(os.environ.get("TDW_DATA_DIR",
                                str(BASE_DIR / "data"))).expanduser()
 COOKIE_NAME = "tdw_session"
 SESSION_TTL = 30 * 24 * 3600          # 30 days
-SLIDE_AFTER = 12 * 3600               # re-issue cookie after 12h
 LOGIN_MAX_ATTEMPTS = 8
 LOGIN_WINDOW = 600                    # 10 minutes
 STATIC_DIR = BASE_DIR / "static"
 MAX_BODY = 32 * 1024 * 1024           # upload parts are 8 MiB
+MAX_LIVE_DRIVES = 12                  # concurrent bot connections
+MAX_AUTO_LOADED = 8                   # drives restored at boot for shares
+DRIVE_IDLE_TTL = 30 * 60              # reap idle drives after 30 min
+DRIVE_START_TIMEOUT = 120
 SHARED_MIME = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
     ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
@@ -73,18 +80,14 @@ class _TokenScrub(logging.Filter):
     def add(self, token: str):
         if token:
             self._secrets.add(token)
-        for h in list(self._secrets)[-20:]:
-            pass  # bounded set; tokens are few
 
     def filter(self, record):
-        msg, tok = record.getMessage(), None
+        msg = record.getMessage()
         for s in self._secrets:
             if s in msg:
-                tok = s
+                record.msg = msg.replace(s, "***TOKEN***")
+                record.args = None
                 break
-        if tok:
-            record.msg = msg.replace(tok, "***TOKEN***")
-            record.args = None
         return True
 
 
@@ -95,7 +98,6 @@ def setup_logging() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger().setLevel(logging.INFO)
     for name in ("teledriveweb", "teledriveweb.drive", "aiohttp.server",
                  "telebotdrive.mirror"):
         logging.getLogger(name).addFilter(SCRUB)
@@ -128,6 +130,12 @@ def _b64d(txt: str) -> bytes:
     return base64.urlsafe_b64decode(txt + "=" * (-len(txt) % 4))
 
 
+def creds_key(creds: dict) -> str:
+    """Stable per-user key derived from the bot token + channel."""
+    return hashlib.sha256(
+        f"{creds.get('t')}|{creds.get('c')}".encode()).hexdigest()[:16]
+
+
 class SessionCodec:
     """AES-256-GCM encrypted cookie payload."""
 
@@ -155,13 +163,100 @@ class SessionCodec:
             return None
 
 
+# ------------------------------------------------------------------ users
+class UserStore:
+    """Per-user credentials, encrypted at rest, so drives can be re-created
+    after restarts (public share links depend on a live drive)."""
+
+    def __init__(self, data_dir: Path, key: bytes):
+        self.path = data_dir / "users.json"
+        self.aead = AESGCM(key)
+        self._users: Dict[str, dict] = {}
+        self._load()
+
+    def _decrypt_file(self, path: Path, aad: bytes):
+        raw = path.read_bytes()
+        nonce, ct = raw[:12], raw[12:]
+        plain = self.aead.decrypt(nonce, ct, aad)
+        return json.loads(plain.decode())
+
+    def _load(self):
+        if self.path.exists():
+            try:
+                d = self._decrypt_file(self.path, b"tdw-users")
+                if isinstance(d, dict):
+                    self._users = d.get("users", {})
+                return
+            except (InvalidTag, ValueError, OSError, KeyError,
+                    UnicodeDecodeError):
+                log.warning("users.json unreadable — starting fresh")
+        # migrate the legacy single-user credentials.bin
+        legacy = self.path.parent / "credentials.bin"
+        if legacy.exists():
+            try:
+                creds = self._decrypt_file(legacy, b"tdw-creds")
+                k = creds_key(creds)
+                self._users[k] = {"creds": creds, "added": int(time.time()),
+                                  "seen": int(time.time())}
+                self.save()
+                legacy.rename(legacy.with_suffix(".bin.imported"))
+                log.info("migrated legacy credentials for one user")
+            except (InvalidTag, ValueError, OSError, KeyError,
+                    UnicodeDecodeError):
+                pass
+
+    def save(self):
+        blob = json.dumps({"users": self._users}, separators=(",", ":"))
+        nonce = secrets.token_bytes(12)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_bytes(nonce + self.aead.encrypt(nonce, blob.encode(),
+                                                  b"tdw-users"))
+        tmp.replace(self.path)
+
+    def upsert(self, creds: dict) -> str:
+        k = creds_key(creds)
+        now = int(time.time())
+        entry = self._users.get(k) or {"added": now}
+        entry["creds"] = creds
+        entry["seen"] = now
+        self._users[k] = entry
+        # cap the store (LRU by seen)
+        if len(self._users) > 50:
+            for old in sorted(self._users,
+                              key=lambda x: -self._users[x].get("seen", 0)
+                              )[50:]:
+                self._users.pop(old, None)
+        self.save()
+        return k
+
+    def get(self, key: str) -> Optional[dict]:
+        e = self._users.get(key)
+        return e.get("creds") if e else None
+
+    def recent(self, n: int) -> List[tuple]:
+        ranked = sorted(self._users.items(),
+                        key=lambda kv: -kv[1].get("seen", 0))
+        return [(k, v["creds"]) for k, v in ranked[:n] if v.get("creds")]
+
+    def find_by_channel(self, channel_id) -> Optional[dict]:
+        for v in self._users.values():
+            c = v.get("creds") or {}
+            try:
+                if int(c.get("c")) == int(channel_id):
+                    return c
+            except (TypeError, ValueError):
+                continue
+        return None
+
+
 # ------------------------------------------------------------------ shares
 class ShareStore:
     """Revocable public share links, persisted as JSON in the data dir.
 
     Each share snapshots the channel message refs of the file at creation
-    time, so public downloads work through streaming without exposing any
-    credentials. Revoking a link (or deleting the file) kills it.
+    time, is tagged with its owner (a credentials key), and is removed when
+    its file is deleted. Public downloads resolve the owning user's drive
+    from the persisted user store.
     """
 
     def __init__(self, data_dir: Path):
@@ -178,20 +273,21 @@ class ShareStore:
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False,
-                                  indent=1))
+        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=1))
         tmp.replace(self.path)
 
-    def create(self, vpath: str, node, refs: List[dict]) -> dict:
+    def create(self, vpath: str, node, refs: List[dict], owner: str,
+               channel_id) -> dict:
         token = secrets.token_urlsafe(20)
         item = {
             "token": token,
+            "owner": owner,
             "vpath": vpath,
             "name": node["name"],
             "size": int(node["size"] or 0),
             "mime": node["mime"] or _guess_mime(node["name"]),
             "encrypted": bool(node["encrypted"]),
-            "channel_id": None,   # filled by the caller
+            "channel_id": channel_id,
             "created": int(time.time()),
             "downloads": 0,
             "refs": [{"p": r["part"], "mid": r.get("message_id"),
@@ -204,23 +300,26 @@ class ShareStore:
     def get(self, token: str):
         return self._items.get(token)
 
-    def list_all(self, channel_id) -> list:
+    def list_all(self, owner: str) -> list:
         out = []
         for it in self._items.values():
+            if it.get("owner") != owner:
+                continue
             it = dict(it)
             it.pop("refs", None)
             out.append(it)
         out.sort(key=lambda x: -x.get("created", 0))
         return out
 
-    def revoke(self, token: str) -> bool:
-        if token in self._items:
-            del self._items[token]
-            self.save()
-            return True
-        return False
+    def revoke(self, token: str, owner: str) -> bool:
+        it = self._items.get(token)
+        if not it or it.get("owner") != owner:
+            return False
+        del self._items[token]
+        self.save()
+        return True
 
-    def rename_path(self, old: str, new: str) -> int:
+    def rename_path(self, owner: str, old: str, new: str) -> int:
         """Keep share links alive across rename/move (dirs included)."""
         old = old.rstrip("/")
         new = new.rstrip("/")
@@ -228,6 +327,8 @@ class ShareStore:
             return 0
         changed = 0
         for it in self._items.values():
+            if it.get("owner") != owner:
+                continue
             vp = (it.get("vpath") or "").rstrip("/")
             if vp == old:
                 it["vpath"] = new or "/"
@@ -239,10 +340,12 @@ class ShareStore:
             self.save()
         return changed
 
-    def remove_for_paths(self, removed: list) -> int:
-        """Drop shares whose file lived inside a deleted subtree."""
+    def remove_for_paths(self, owner: str, removed: list) -> int:
+        """Drop the owner's shares whose file lived inside a deleted subtree."""
         gone = []
         for token, it in self._items.items():
+            if it.get("owner") != owner:
+                continue
             for r in removed:
                 rp = r["path"].rstrip("/") + "/"
                 vp = it.get("vpath", "").rstrip("/") + "/"
@@ -254,6 +357,18 @@ class ShareStore:
         if gone:
             self.save()
         return len(gone)
+
+    def adopt_legacy(self, owner: str, channel_id) -> int:
+        """Old single-tenant shares (no owner) belong to whoever logs in
+        with the matching channel."""
+        changed = 0
+        for it in self._items.values():
+            if not it.get("owner") and it.get("channel_id") == channel_id:
+                it["owner"] = owner
+                changed += 1
+        if changed:
+            self.save()
+        return changed
 
     def bump_download(self, token: str):
         it = self._items.get(token)
@@ -267,9 +382,93 @@ def _guess_mime(name: str) -> str:
                            "application/octet-stream")
 
 
-# ------------------------------------------------------------------ helpers
-def json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
+# ------------------------------------------------------------------ registry
+class DriveRegistry:
+    """One isolated DriveService per distinct credentials (per user).
+
+    Sessions never share state: each request resolves its drive strictly
+    from its own session's credentials. Idle drives are closed by the
+    reaper and transparently re-created on demand.
+    """
+
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self._drives: Dict[str, DriveService] = {}
+        self._seen: Dict[str, float] = {}
+        self._locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    async def get(self, creds: dict) -> DriveService:
+        k = creds_key(creds)
+        async with self._locks[k]:
+            d = self._drives.get(k)
+            if d is not None and d.index is not None:
+                self._seen[k] = time.time()
+                return d
+            if d is not None:
+                try:
+                    await d.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._drives.pop(k, None)
+            nd = DriveService(self.data_dir, creds.get("t"), creds.get("c"),
+                              creds.get("o") or None,
+                              db_name=f"index-{k}")
+            SCRUB.add(creds.get("t") or "")
+            try:
+                await asyncio.wait_for(nd.start(),
+                                       timeout=DRIVE_START_TIMEOUT)
+            except Exception:
+                try:
+                    await nd.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self._drives[k] = nd
+            self._seen[k] = time.time()
+            log.info("drive ready for user %s (@%s)", k[:6], nd.bot_username)
+            return nd
+
+    def has(self, k: str) -> bool:
+        d = self._drives.get(k)
+        return bool(d and d.index is not None)
+
+    def count(self) -> int:
+        return sum(1 for d in self._drives.values() if d.index is not None)
+
+    async def get_by_key(self, k: str, users: "UserStore") -> DriveService:
+        creds = users.get(k)
+        if not creds:
+            raise DriveError("no stored credentials for this link", 410)
+        return await self.get(creds)
+
+    async def reap(self, idle_ttl: float) -> int:
+        """Close drives idle beyond the TTL (active uploads block reaping)."""
+        now = time.time()
+        closed = 0
+        for k, d in list(self._drives.items()):
+            if now - self._seen.get(k, 0) < idle_ttl:
+                continue
+            if getattr(d, "busy", False):
+                continue
+            async with self._locks[k]:
+                if self._drives.get(k) is not d:
+                    continue
+                self._drives.pop(k, None)
+                closed += 1
+                try:
+                    await d.close()
+                    log.info("reaped idle drive %s", k[:6])
+                except Exception:  # noqa: BLE001
+                    pass
+        return closed
+
+    async def close_all(self):
+        for k, d in list(self._drives.items()):
+            self._drives.pop(k, None)
+            try:
+                await d.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class Auth:
@@ -318,7 +517,6 @@ class Auth:
         if not jti:
             return
         self.revoked[jti] = payload.get("exp", int(time.time()))
-        # prune expired revocations
         now = time.time()
         self.revoked = {k: v for k, v in self.revoked.items() if v > now}
         self.revoked_path.write_text(json.dumps(self.revoked))
@@ -344,13 +542,13 @@ SECURITY_HEADERS = {
 }
 
 
+def json_error(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
 @web.middleware
 async def security_middleware(request: web.Request, handler):
-    is_api = request.path.startswith("/api/") or request.path == "/healthz"
-    if is_api:
-        resp = await handler(request)
-    else:
-        resp = await handler(request)
+    resp = await handler(request)
     for k, v in SECURITY_HEADERS.items():
         resp.headers.setdefault(k, v)
     if request.path.startswith("/api/"):
@@ -365,6 +563,9 @@ async def error_middleware(request: web.Request, handler):
     except DriveError as exc:
         log.info("drive error on %s: %s", request.path, exc)
         return json_error(exc.status, str(exc))
+    except TelegramAPIError as exc:
+        log.info("telegram error on %s: %s", request.path, exc)
+        return json_error(502, f"Telegram error: {exc}")
     except NotFoundError as exc:
         return json_error(404, f"not found: {exc}")
     except (AlreadyExistsError,) as exc:
@@ -462,16 +663,16 @@ def parse_range(header: str, size: int):
 
 
 async def stream_file_response(request, refs, total, mime, name,
-                               attachment, scrub=None):
-    """Shared streaming logic for /api/download and public shares."""
+                               attachment):
+    """Shared streaming logic for /api/download, /api/raw and shares."""
+    drive = request.app.get("_stream_drive")
     if request.method == "HEAD":
-        resp = web.Response(status=200, headers={
+        return web.Response(status=200, headers={
             "Content-Length": str(total),
             "Accept-Ranges": "bytes",
             "Content-Type": mime or "application/octet-stream",
             "Content-Disposition": _disposition(name, attachment),
         })
-        return resp
 
     rng = parse_range(request.headers.get("Range"), total)
     if rng:
@@ -487,8 +688,7 @@ async def stream_file_response(request, refs, total, mime, name,
         resp = web.StreamResponse(status=206, headers=headers)
         await resp.prepare(request)
         try:
-            async for chunk in request.app["drive"].iter_range(refs,
-                                                               start, end):
+            async for chunk in drive.iter_range(refs, start, end):
                 await resp.write(chunk)
         except DriveError as exc:
             log.warning("stream aborted: %s", exc)
@@ -506,8 +706,7 @@ async def stream_file_response(request, refs, total, mime, name,
     await resp.prepare(request)
     if total > 0:
         try:
-            async for chunk in request.app["drive"].iter_range(refs,
-                                                               0, total - 1):
+            async for chunk in drive.iter_range(refs, 0, total - 1):
                 await resp.write(chunk)
         except DriveError as exc:
             log.warning("stream aborted: %s", exc)
@@ -522,9 +721,8 @@ async def h_index(request: web.Request) -> web.Response:
 
 
 async def h_healthz(request: web.Request) -> web.Response:
-    drive = request.app["drive"]
-    return web.json_response({"ok": True,
-                              "drive": bool(drive and drive.index)})
+    return web.json_response(
+        {"ok": True, "drives": request.app["registry"].count()})
 
 
 async def h_login(request: web.Request) -> web.Response:
@@ -559,14 +757,11 @@ async def h_login(request: web.Request) -> web.Response:
         channel_id = int(f"-100{channel_id}")
 
     SCRUB.add(token)
-    drive = DriveService(DATA_DIR, token, channel_id, owner_id)
+    creds = {"t": token, "c": channel_id, "o": owner_id or 0}
+    registry: DriveRegistry = request.app["registry"]
     try:
-        await asyncio.wait_for(drive.start(), timeout=120)
+        drive = await registry.get(creds)
     except TelegramAPIError as exc:
-        try:
-            await drive.close()
-        except Exception:  # noqa: BLE001
-            pass
         if exc.code == 401:
             return json_error(401, "توکن ربات نامعتبر است (دسترسی رد شد)")
         if exc.code in (400, 403, 404):
@@ -574,26 +769,12 @@ async def h_login(request: web.Request) -> web.Response:
                                    f"{exc}")
         return json_error(502, f"خطای تلگرام: {exc}")
     except asyncio.TimeoutError:
-        try:
-            await drive.close()
-        except Exception:  # noqa: BLE001
-            pass
         return json_error(504, "اتصال به تلگرام زمان‌کشی خورد")
     except Exception as exc:  # noqa: BLE001
-        try:
-            await drive.close()
-        except Exception:  # noqa: BLE001
-            pass
         return json_error(502, f"اتصال ناموفق: {exc}")
 
-    # success: replace any previous drive
-    old = request.app["drive"]
-    request.app["drive"] = drive
-    if old:
-        asyncio.ensure_future(_close_later(old))
-
-    creds = {"t": token, "c": channel_id, "o": owner_id or 0}
-    _save_credentials(request.app, creds)
+    request.app["users"].upsert(creds)
+    request.app["shares"].adopt_legacy(creds_key(creds), drive.channel_id)
 
     auth: Auth = request.app["auth"]
     payload = auth.new_payload(creds)
@@ -604,88 +785,6 @@ async def h_login(request: web.Request) -> web.Response:
         "csrf": payload["csrf"],
     })
     return auth.issue(resp, payload, auth.is_secure(request))
-
-
-async def _close_later(drive: DriveService):
-    try:
-        await drive.close()
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _save_credentials(app: web.Application, creds: dict) -> None:
-    """Persist credentials encrypted at rest so public share links keep
-    working after restarts (the drive auto-restores on boot)."""
-    key = app["key"]
-    nonce = secrets.token_bytes(12)
-    blob = nonce + AESGCM(key).encrypt(
-        nonce, json.dumps(creds, separators=(",", ":")).encode(),
-        b"tdw-creds")
-    (DATA_DIR / "credentials.bin").write_bytes(blob)
-
-
-def _load_credentials(app: web.Application):
-    f = DATA_DIR / "credentials.bin"
-    if not f.exists():
-        return None
-    try:
-        raw = f.read_bytes()
-        nonce, ct = raw[:12], raw[12:]
-        plain = AESGCM(app["key"]).decrypt(nonce, ct, b"tdw-creds")
-        return json.loads(plain.decode())
-    except (InvalidTag, ValueError, OSError, KeyError, UnicodeDecodeError):
-        return None
-
-
-async def _boot_drive(app: web.Application, creds: dict) -> bool:
-    drive = DriveService(DATA_DIR, creds["t"], creds["c"],
-                         creds.get("o") or None)
-    try:
-        await drive.start()
-    except TelegramAPIError as exc:
-        try:
-            await drive.close()
-        except Exception:  # noqa: BLE001
-            pass
-        if exc.code == 401:
-            log.warning("stored credentials are invalid — drive not "
-                        "restored (re-login required)")
-            return False
-        log.warning("drive restore failed (%s) — will retry", exc)
-        return False
-    except Exception as exc:  # noqa: BLE001
-        try:
-            await drive.close()
-        except Exception:  # noqa: BLE001
-            pass
-        log.warning("drive restore failed (%s) — will retry", exc)
-        return False
-    old = app["drive"]
-    app["drive"] = drive
-    if old:
-        asyncio.ensure_future(_close_later(old))
-    log.info("drive restored from stored credentials (@%s)",
-             drive.bot_username)
-    return True
-
-
-async def _drive_keeper(app: web.Application):
-    """Auto-restore the drive from encrypted credentials after restarts;
-    retry with backoff while the server is up (public share links depend
-    on a live drive)."""
-    backoff = 10
-    while True:
-        drive = app["drive"]
-        if drive is None:
-            creds = _load_credentials(app)
-            if creds and creds.get("t"):
-                if await _boot_drive(app, creds):
-                    backoff = 10
-                else:
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 300)
-                    continue
-        await asyncio.sleep(30)
 
 
 async def h_logout(request: web.Request) -> web.Response:
@@ -701,48 +800,52 @@ async def h_me(request: web.Request) -> web.Response:
     payload = request.app["auth"].session(request)
     if not payload:
         return web.json_response({"authenticated": False})
-    drive = request.app["drive"]
     creds = payload.get("creds") or {}
     out = {"authenticated": True, "csrf": payload["csrf"],
            "owner_id": creds.get("o") or None,
-           "drive_ready": bool(drive and drive.index)}
-    if drive and drive.index:
+           "drive_ready": False}
+    try:
+        drive = await request.app["registry"].get(creds)
+        out["drive_ready"] = True
         out.update({
             "bot": drive.bot_username,
             "channel": drive.channel_title,
             "channel_id": drive.channel_id,
             "stats": drive.stats(),
         })
+    except Exception as exc:  # noqa: BLE001
+        log.info("drive not ready for %s: %s", creds_key(creds)[:6], exc)
     return web.json_response(out)
 
 
-def _drive(request: web.Request) -> DriveService:
-    drive = request.app["drive"]
-    if not drive or not drive.index:
-        raise DriveError("درایو آماده نیست؛ دوباره وارد شوید", 503)
+async def _drive_for(request: web.Request, payload: dict) -> DriveService:
+    """Resolve the drive strictly from THIS session's credentials."""
+    registry: DriveRegistry = request.app["registry"]
+    drive = await registry.get(payload.get("creds") or {})
+    request.app["_stream_drive"] = drive   # consumed by streaming helpers
     return drive
 
 
 async def h_list(request: web.Request) -> web.Response:
-    require_auth(request)
-    drive = _drive(request)
+    payload = require_auth(request)
+    drive = await _drive_for(request, payload)
     force = request.query.get("force") in ("1", "true")
     await drive.refresh(force=force)
     path = drive.index.normalize(request.query.get("path") or "/")
     data = drive.list_dir(path)
-    shares = request.app["shares"]
-    shared = {s["vpath"] for s in shares.list_all(None)
+    owner = creds_key(payload.get("creds") or {})
+    shared = {s["vpath"] for s in request.app["shares"].list_all(owner)
               if s.get("vpath")}
     for e in data["entries"]:
         p = (path.rstrip("/") + "/" + e["name"]).replace("//", "/")
-        e["shared"] = e["name"] and (p in shared)
+        e["shared"] = bool(e["name"]) and (p in shared)
     return web.json_response(data)
 
 
 async def h_mkdir(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     path = drive.index.normalize(body.get("path") or "")
     if path == "/":
@@ -754,37 +857,40 @@ async def h_mkdir(request: web.Request) -> web.Response:
 async def h_rename(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     path = drive.index.normalize(body.get("path") or "")
     new_name = (body.get("new_name") or "").strip()
     if not new_name:
         return json_error(400, "نام جدید لازم است")
     full = await drive.rename(path, new_name)
-    request.app["shares"].rename_path(path, full)
+    request.app["shares"].rename_path(creds_key(payload["creds"]), path,
+                                      full)
     return web.json_response({"ok": True, "path": full})
 
 
 async def h_move(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     src = drive.index.normalize(body.get("src") or "")
     dst_dir = drive.index.normalize(body.get("dst_dir") or "/")
     target = await drive.move(src, dst_dir)
-    request.app["shares"].rename_path(src, target)
+    request.app["shares"].rename_path(creds_key(payload["creds"]), src,
+                                      target)
     return web.json_response({"ok": True, "path": target})
 
 
 async def h_delete(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     paths = body.get("paths") or []
     if isinstance(paths, str):
         paths = [paths]
+    owner = creds_key(payload["creds"])
     removed, total = [], 0
     for p in paths:
         path = drive.index.normalize(p or "")
@@ -792,14 +898,14 @@ async def h_delete(request: web.Request) -> web.Response:
             return json_error(400, "حذف ریشه مجاز نیست")
         removed.extend(await drive.delete(path))
         total += 1
-    n_shares = request.app["shares"].remove_for_paths(removed)
+    n_shares = request.app["shares"].remove_for_paths(owner, removed)
     return web.json_response({"ok": True, "deleted": total,
                               "shares_removed": n_shares})
 
 
 async def h_download(request: web.Request) -> web.Response:
-    require_auth(request)
-    drive = _drive(request)
+    payload = require_auth(request)
+    drive = await _drive_for(request, payload)
     path = drive.index.normalize(request.query.get("path") or "")
     node = drive.resolve_file(path)
     if node["encrypted"]:
@@ -815,8 +921,8 @@ async def h_raw(request: web.Request) -> web.Response:
     """Authenticated inline streaming — powers in-site previews (images,
     video/audio seeking, PDF embeds). Same engine as downloads, just
     served inline."""
-    require_auth(request)
-    drive = _drive(request)
+    payload = require_auth(request)
+    drive = await _drive_for(request, payload)
     path = drive.index.normalize(request.query.get("path") or "")
     node = drive.resolve_file(path)
     if node["encrypted"]:
@@ -831,7 +937,7 @@ async def h_raw(request: web.Request) -> web.Response:
 async def h_send(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     path = drive.index.normalize(body.get("path") or "")
     return web.json_response(await drive.send_to_owner(path))
@@ -841,7 +947,7 @@ async def h_send(request: web.Request) -> web.Response:
 async def h_upload_init(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     name = (body.get("name") or "").strip()
     size = int(body.get("size") or 0)
@@ -856,7 +962,7 @@ async def h_upload_init(request: web.Request) -> web.Response:
 async def h_upload_part(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     sid = request.headers.get("X-TDW-Upload", "")
     try:
         idx = int(request.headers.get("X-TDW-Part", "-1"))
@@ -874,15 +980,17 @@ async def h_upload_part(request: web.Request) -> web.Response:
 async def h_upload_abort(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
-    await request.app["drive"].upload_abort(body.get("upload_id") or "")
+    await drive.upload_abort(body.get("upload_id") or "")
     return web.json_response({"ok": True})
 
 
 # ------------------------------------------------------------- share APIs
 async def h_shares_list(request: web.Request) -> web.Response:
-    require_auth(request)
-    items = request.app["shares"].list_all(None)
+    payload = require_auth(request)
+    owner = creds_key(payload["creds"])
+    items = request.app["shares"].list_all(owner)
     for it in items:
         it["url"] = share_url(request, it["token"])
     return web.json_response({"shares": items})
@@ -898,7 +1006,7 @@ def share_url(request: web.Request, token: str) -> str:
 async def h_shares_create(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
-    drive = _drive(request)
+    drive = await _drive_for(request, payload)
     body = await read_json(request)
     path = drive.index.normalize(body.get("path") or "")
     node = drive.resolve_file(path)
@@ -907,9 +1015,11 @@ async def h_shares_create(request: web.Request) -> web.Response:
     refs = drive.message_refs(node)
     if not refs:
         return json_error(400, "فایل خالی است")
-    share_internal = request.app["shares"].create(path, node, refs)
-    share_internal["channel_id"] = drive.channel_id
-    request.app["shares"].save()
+    owner = creds_key(payload["creds"])
+    share_internal = request.app["shares"].create(path, node, refs, owner,
+                                                  drive.channel_id)
+    # return a copy WITHOUT the internal refs snapshot (create() returns
+    # the stored dict — popping refs from it would break public downloads)
     share_out = {k: v for k, v in share_internal.items() if k != "refs"}
     share_out["url"] = share_url(request, share_internal["token"])
     return web.json_response({"ok": True, "share": share_out})
@@ -919,7 +1029,8 @@ async def h_shares_revoke(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
     token = request.match_info["token"]
-    if not request.app["shares"].revoke(token):
+    owner = creds_key(payload["creds"])
+    if not request.app["shares"].revoke(token, owner):
         return json_error(404, "لینک پیدا نشد")
     return web.json_response({"ok": True})
 
@@ -927,27 +1038,70 @@ async def h_shares_revoke(request: web.Request) -> web.Response:
 # ------------------------------------------------------------- public share
 async def h_share_file(request: web.Request) -> web.Response:
     token = request.match_info["token"]
-    share = request.app["shares"].get(token)
+    shares: ShareStore = request.app["shares"]
+    share = shares.get(token)
     if not share:
         return json_error(404, "لینک اشتراکی پیدا نشد (حذف شده؟)")
     if share.get("encrypted"):
         return json_error(400, "این فایل رمزنگاری‌شده است")
-    drive = request.app["drive"]
-    if not drive or not drive.index:
-        return json_error(503, "درایو در دسترس نیست؛ بعداً دوباره تلاش "
-                               "کنید")
+    owner = share.get("owner")
+    users: UserStore = request.app["users"]
+    creds = users.get(owner) if owner else users.find_by_channel(
+        share.get("channel_id"))
+    if not creds:
+        return json_error(410, "این لینک دیگر معتبر نیست")
+    registry: DriveRegistry = request.app["registry"]
+    try:
+        drive = await registry.get(creds)
+    except Exception as exc:  # noqa: BLE001
+        return json_error(503, f"درایو در دسترس نیست: {exc}")
+    request.app["_stream_drive"] = drive
     refs = [{"part": r["p"], "message_id": r.get("mid"),
              "file_id": r["fid"], "size": r["s"]} for r in share["refs"]]
     attachment = request.match_info.get("mode") == "dl" or \
         request.path.endswith("/download") or \
         request.query.get("dl") in ("1", "true")
-    dl_flag = attachment
     resp = await stream_file_response(
         request, refs, int(share.get("size") or 0), share.get("mime"),
-        share.get("name") or "file", attachment=dl_flag)
+        share.get("name") or "file", attachment=attachment)
     if request.method == "GET":
-        request.app["shares"].bump_download(token)
+        shares.bump_download(token)
     return resp
+
+
+# ------------------------------------------------------------------ keeper
+async def _drive_keeper(app: web.Application):
+    """Keeps the most recent users' drives alive (public share links depend
+    on a live drive) and reaps idle ones to stay within resource limits."""
+    registry: DriveRegistry = app["registry"]
+    users: UserStore = app["users"]
+    fails: Dict[str, float] = {}
+    while True:
+        try:
+            for k, creds in users.recent(MAX_AUTO_LOADED):
+                if registry.has(k):
+                    continue
+                if time.time() - fails.get(k, 0) < 60:
+                    continue
+                try:
+                    await registry.get(creds)
+                    fails.pop(k, None)
+                except TelegramAPIError as exc:
+                    if exc.code == 401:
+                        log.warning("stored credentials for %s are invalid; "
+                                    "dropping from the auto-load list",
+                                    k[:6])
+                        fails[k] = time.time() + 10 * 3600
+                    else:
+                        fails[k] = time.time()
+                except Exception:  # noqa: BLE001
+                    fails[k] = time.time()
+            await registry.reap(DRIVE_IDLE_TTL)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("keeper iteration failed")
+        await asyncio.sleep(60)
 
 
 # --------------------------------------------------------------------- app
@@ -962,8 +1116,10 @@ def build_app() -> web.Application:
     app["key"] = key
     app["auth"] = Auth(SessionCodec(key), DATA_DIR)
     app["shares"] = ShareStore(DATA_DIR)
-    app["drive"] = None
+    app["users"] = UserStore(DATA_DIR, key)
+    app["registry"] = DriveRegistry(DATA_DIR)
     app["login_attempts"] = defaultdict(deque)
+    app["_stream_drive"] = None
 
     # routes — static / public
     app.router.add_get("/", h_index)
@@ -1005,9 +1161,9 @@ def build_app() -> web.Application:
         task = app.get("keeper")
         if task:
             task.cancel()
-        drive = app.get("drive")
-        if drive:
-            await drive.close()
+        registry: DriveRegistry = app.get("registry")
+        if registry:
+            await registry.close_all()
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
