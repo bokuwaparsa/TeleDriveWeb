@@ -811,6 +811,23 @@ async def h_download(request: web.Request) -> web.Response:
         attachment=True)
 
 
+async def h_raw(request: web.Request) -> web.Response:
+    """Authenticated inline streaming — powers in-site previews (images,
+    video/audio seeking, PDF embeds). Same engine as downloads, just
+    served inline."""
+    require_auth(request)
+    drive = _drive(request)
+    path = drive.index.normalize(request.query.get("path") or "")
+    node = drive.resolve_file(path)
+    if node["encrypted"]:
+        return json_error(400, "فایل رمزنگاری‌شده در وب پشتیبانی نمی‌شود")
+    refs = drive.message_refs(node)
+    return await stream_file_response(
+        request, refs, int(node["size"] or 0),
+        node["mime"] or _guess_mime(node["name"]), node["name"],
+        attachment=False)
+
+
 async def h_send(request: web.Request) -> web.Response:
     payload = require_auth(request)
     require_csrf(request, payload)
@@ -968,6 +985,7 @@ def build_app() -> web.Application:
     app.router.add_post("/api/move", h_move)
     app.router.add_post("/api/delete", h_delete)
     app.router.add_get("/api/download", h_download)
+    app.router.add_get("/api/raw", h_raw)
     app.router.add_post("/api/send", h_send)
 
     # upload

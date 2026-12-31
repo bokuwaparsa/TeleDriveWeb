@@ -262,19 +262,26 @@ class DriveService:
         prefix = self.index.normalize(path)
         if prefix == "/":
             raise BadPathError("cannot delete the root directory")
+        node = self.index.resolve(prefix)
+        if node is None:
+            raise NotFoundError(f"not found: {prefix}")
         # collect victims (id -> full path) BEFORE the db delete removes
-        # them; index.delete() returns rows keyed by node id
+        # them; index.delete() returns rows keyed by node id. Works for
+        # single files AND directory subtrees.
         victims: List[tuple] = []
 
-        def collect(p: str) -> None:
+        def collect_dir(p: str) -> None:
             for r in self.index.list_dir(p):
                 cp = p.rstrip("/") + "/" + r["name"]
                 if r["is_dir"]:
-                    collect(cp)
+                    collect_dir(cp)
                 else:
                     victims.append((r["id"], cp))
 
-        collect(prefix)
+        if node["is_dir"]:
+            collect_dir(prefix)
+        else:
+            victims.append((node["id"], prefix))
         removed = self.index.delete(prefix)
         by_id = {r["id"]: r for r in removed}
         out: List[dict] = []
@@ -321,7 +328,8 @@ class DriveService:
         sid = secrets.token_urlsafe(16)
         self._uploads[sid] = UploadSession(vpath, name, int(size), mime)
         return {"upload_id": sid, "part_size": PART_SIZE,
-                "path": vpath, "chunked": size > PART_SIZE}
+                "path": vpath, "chunked": size > PART_SIZE,
+                "overwrite": existing is not None}
 
     async def upload_part(self, sid: str, idx: int, data: bytes,
                           last: bool) -> dict:
@@ -392,6 +400,16 @@ class DriveService:
     async def _commit_upload(self, sess: UploadSession) -> None:
         sha_hex = sess.sha.hexdigest()
         refs = sess.refs
+        # replacing an existing file: remember its channel messages so the
+        # old copies don't linger in the channel after the new upload lands
+        old_mids, seen = [], set()
+        existing = self.index.resolve(sess.vpath)
+        if existing is not None and not existing["is_dir"]:
+            for ref in self.index.message_refs(existing):
+                mid = ref.get("message_id")
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    old_mids.append(mid)
         if not refs:
             node = self.index.create_file(sess.vpath, size=0,
                                           mime=sess.mime, parents=True)
@@ -410,6 +428,12 @@ class DriveService:
                                          ref["size"])
                 self.index.finalize_file(node["id"], sess.size, len(refs),
                                          PART_SIZE, sha_hex, False)
+        # the new upload is committed — remove the replaced file's messages
+        for mid in old_mids:
+            try:
+                await self.client.delete_message(self.channel_id, mid)
+            except Exception:  # noqa: BLE001
+                pass
         self._dirty()
         log.info("uploaded %s (%d bytes, %d part(s)) via web",
                  sess.vpath, sess.size, len(refs))
