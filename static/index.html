@@ -19,7 +19,7 @@
 <main id="view-login" class="view center hidden">
   <form id="login-form" class="glass login-card" autocomplete="off">
     <div class="login-head">
-      <div class="logo-badge">✈️</div>
+      <div class="logo-badge"><svg viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M21.6 2.2 2.9 9.4c-1 .4-1 1.4-.2 1.7l4.9 1.5 1.9 5.9c.3.8 1.3.9 1.8.2l2.6-3.2 4.9 3.6c.7.5 1.7.1 1.9-.8l3-14.3c.2-1.1-.8-1.9-2.1-1.8z"/></svg></div>
       <h1>TeleDriveWeb</h1>
       <p class="muted">پنل مدیریت درایو تلگرامی شما</p>
     </div>
@@ -27,7 +27,7 @@
       <span>توکن ربات (TELEGRAM_BOT_TOKEN)</span>
       <div class="input-wrap">
         <input id="f-token" type="password" dir="ltr" placeholder="123456:AA…" required spellcheck="false">
-        <button type="button" class="icon-btn eye" id="toggle-token" title="نمایش/مخفی" aria-label="نمایش توکن">👁</button>
+        <button type="button" class="icon-btn eye" id="toggle-token" title="نمایش/مخفی" aria-label="نمایش توکن"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>
       </div>
     </label>
     <label class="field">
@@ -50,16 +50,16 @@
 <main id="view-panel" class="view hidden">
   <header class="glass topbar">
     <div class="brand">
-      <span class="logo-badge small">✈️</span>
+      <span class="logo-badge small"><svg viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M21.6 2.2 2.9 9.4c-1 .4-1 1.4-.2 1.7l4.9 1.5 1.9 5.9c.3.8 1.3.9 1.8.2l2.6-3.2 4.9 3.6c.7.5 1.7.1 1.9-.8l3-14.3c.2-1.1-.8-1.9-2.1-1.8z"/></svg></span>
       <div>
         <strong>TeleDriveWeb</strong>
         <div id="drive-title" class="tiny muted">…</div>
       </div>
     </div>
     <div class="top-actions">
-      <button id="btn-shares" class="icon-btn" title="لینک‌های اشتراکی">🔗</button>
-      <button id="btn-refresh" class="icon-btn" title="به‌روزرسانی">⟳</button>
-      <button id="btn-theme" class="icon-btn" title="تم روشن/تاریک">🌓</button>
+      <button id="btn-shares" class="icon-btn" title="لینک‌های اشتراکی"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98"/><path d="m15.41 6.51-6.82 3.98"/></svg></button>
+      <button id="btn-refresh" class="icon-btn" title="به‌روزرسانی"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+      <button id="btn-theme" class="icon-btn" title="تم روشن/تاریک"></button>
       <button id="btn-logout" class="btn ghost sm">خروج</button>
     </div>
   </header>
@@ -70,8 +70,8 @@
   </section>
 
   <section class="glass toolbar">
-    <button id="btn-upload" class="btn primary">⬆ آپلود فایل</button>
-    <button id="btn-mkdir" class="btn ghost">＋ پوشه جدید</button>
+    <button id="btn-upload" class="btn primary"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg><span>آپلود فایل</span></button>
+    <button id="btn-mkdir" class="btn ghost"><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg><span>پوشه جدید</span></button>
     <input type="file" id="file-input" multiple class="hidden">
     <input id="search" class="search" type="search" placeholder="جستجو در این پوشه…">
     <select id="sort" class="select" title="ترتیب">
@@ -84,7 +84,7 @@
   <section class="glass filelist-wrap">
     <div id="file-list" class="filelist" role="list"></div>
     <div id="empty-state" class="empty hidden">
-      <div class="empty-emoji">🗂️</div>
+      <svg class="icon-svg lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
       <p>این پوشه خالی است</p>
       <p class="tiny muted">فایل بکشید و اینجا رها کنید یا از دکمه آپلود استفاده کنید</p>
     </div>
@@ -101,7 +101,7 @@
   </footer>
 
   <div id="drop-overlay" class="drop-overlay hidden">
-    <div class="glass drop-card">📥 فایل‌ها را برای آپلود رها کنید</div>
+    <div class="glass drop-card"><svg class="icon-svg xl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span>فایل‌ها را برای آپلود رها کنید</span></div>
   </div>
   <div id="uploads" class="uploads"></div>
 </main>

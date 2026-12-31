@@ -60,6 +60,25 @@ body {
 .center { text-align: center; }
 .dot { margin: 0 6px; opacity: .5; }
 
+/* ---------------- icons (inline SVG) ---------------- */
+.icon-svg {
+  width: 18px; height: 18px; flex-shrink: 0;
+  stroke-width: 2; display: block;
+}
+.icon-svg.lg { width: 40px; height: 40px; margin-bottom: 8px; }
+.icon-svg.xl { width: 34px; height: 34px; }
+.icon-svg.crumb-icon { width: 15px; height: 15px; }
+.btn .icon-svg { width: 17px; height: 17px; }
+.btn { gap: 8px; }
+.badge .icon-svg { width: 11px; height: 11px; display: inline-block; vertical-align: -1.5px; stroke-width: 2.5; }
+.toast .t-icon { display: inline-flex; vertical-align: -3px; margin-inline-end: 7px; }
+.toast .t-icon .icon-svg { width: 14px; height: 14px; stroke-width: 3; }
+.toast.ok .t-icon .icon-svg { stroke: var(--ok); }
+.toast.err .t-icon .icon-svg { stroke: var(--danger); }
+.logo-badge svg { width: 32px; height: 32px; }
+.logo-badge.small svg { width: 20px; height: 20px; }
+.crumb { display: inline-flex; align-items: center; gap: 5px; }
+
 /* ---------------- background blobs ---------------- */
 .bg { position: fixed; inset: 0; z-index: -1; overflow: hidden; background: var(--bg1); }
 .blob { position: absolute; border-radius: 50%; filter: blur(90px); opacity: var(--blob-opacity); transition: opacity .3s; }
@@ -187,13 +206,26 @@ input[type="password"] { font-family: var(--mono); letter-spacing: 1px; }
 @media (hover: none) { .row-actions { opacity: 1; } }
 .ficon {
   width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
-  font-size: 18px; background: var(--input); flex-shrink: 0;
+  background: var(--input); flex-shrink: 0;
 }
-.ficon.folder { background: rgba(42, 171, 238, .16); }
+.ficon .icon-svg { width: 19px; height: 19px; }
+.ficon.folder { background: rgba(255, 183, 60, .16); }
+.ficon.folder .icon-svg { stroke: #f2a93b; fill: rgba(242, 169, 59, .22); }
 .ficon.media { background: rgba(155, 81, 224, .14); }
+.ficon.media .icon-svg { stroke: #b176e8; }
 .ficon.doc { background: rgba(79, 174, 79, .14); }
+.ficon.doc .icon-svg { stroke: #57ab5a; }
 .ficon.archive { background: rgba(232, 158, 79, .16); }
+.ficon.archive .icon-svg { stroke: #e89e4f; }
 .ficon.code { background: rgba(90, 200, 250, .13); }
+.ficon.code .icon-svg { stroke: #5ac8fa; }
+.ficon:not(.folder):not(.media):not(.doc):not(.archive):not(.code) .icon-svg { stroke: var(--text-dim); }
+html[data-theme="light"] .ficon.folder .icon-svg { stroke: #c77c10; fill: rgba(255, 183, 60, .3); }
+html[data-theme="light"] .ficon.media .icon-svg { stroke: #8a3fd0; }
+html[data-theme="light"] .ficon.doc .icon-svg { stroke: #2f8a3a; }
+html[data-theme="light"] .ficon.archive .icon-svg { stroke: #c56f1d; }
+html[data-theme="light"] .ficon.code .icon-svg { stroke: #0a86c7; }
+html[data-theme="light"] .ficon:not(.folder):not(.media):not(.doc):not(.archive):not(.code) .icon-svg { stroke: var(--text-dim); }
 
 .empty { text-align: center; padding: 48px 16px; color: var(--text-dim); }
 .empty-emoji { font-size: 44px; margin-bottom: 6px; }
