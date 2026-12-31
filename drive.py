@@ -120,16 +120,8 @@ class DriveService:
             # real change (no channel writes happen on login)
         self.mirror = mirror
         mirror.start()
-        self._sync_pushed_version()
         self.last_pull = time.time()
         self._cleaner = asyncio.ensure_future(self._cleanup_loop())
-
-    def _sync_pushed_version(self) -> None:
-        """After a restore the local index_version is dump+1; treat the
-        pulled state as already-pushed so refresh() never re-uploads an
-        identical mirror on its own."""
-        if self.mirror is not None and self.index is not None:
-            self.mirror._pushed_version = self.index.index_version
 
     async def close(self) -> None:
         self.closed = True
@@ -172,19 +164,23 @@ class DriveService:
     # --------------------------------------------------------------- mirror
     async def refresh(self, force: bool = False) -> None:
         """Pull the pinned mirror; push any pending local changes first so
-        we never restore stale data over newer local edits."""
+        we never restore stale data over newer local edits. Adoption and
+        push baselines go through the mirror's meta (mirror_local_version /
+        mirror_saved_at) so a restarted drive can never push stale state."""
         async with self._pull_lock:
             if self.closed or self.index is None or self.mirror is None:
                 return
             if not force and time.time() - self.last_pull < MIRROR_TTL:
                 return
             try:
-                if self.mirror._pushed_version != self.index.index_version:
+                no_baseline = not self.index.get_meta("mirror_local_version")
+                if self.mirror.has_local_changes() or (
+                        no_baseline and self.index.stats()["files"]):
                     await self.mirror.push()          # flush pending edits
                 data = await self.mirror.pull()
                 if data:
                     self.index.restore(data, backup=False)
-                    self._sync_pushed_version()
+                    self.mirror.mark_adopted(data)
                 self.last_pull = time.time()
             except MirrorError as exc:
                 log.warning("mirror refresh failed: %s", exc)

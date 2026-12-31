@@ -750,7 +750,9 @@ function previewKind(entry) {
   if ((entry.size || 0) === 0) return "empty";
   const ext = (entry.name.split(".").pop() || "").toLowerCase();
   if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"].includes(ext)) return "image";
-  if (["mp4", "webm", "mov", "m4v"].includes(ext)) return "video";
+  // mkv included: Chromium plays Matroska with H.264/AAC; unsupported
+  // codecs fall back to the download hint via the video error handler
+  if (["mp4", "webm", "mov", "m4v", "mkv"].includes(ext)) return "video";
   if (["mp3", "ogg", "wav", "m4a", "flac", "opus"].includes(ext)) return "audio";
   if (ext === "pdf") return "pdf";
   if (["txt", "md", "json", "js", "py", "css", "html", "htm", "xml", "csv",
@@ -847,6 +849,13 @@ async function openPreview(entry) {
       v.preload = "metadata";
       v.playsInline = true;
       v.src = rawUrl(path);
+      v.addEventListener("error", () => {
+        area.innerHTML = "";
+        const msg = el("div", "empty");
+        msg.innerHTML = svg("info", "lg");
+        msg.appendChild(el("p", null, t("no_preview")));
+        area.appendChild(msg);
+      });
       area.appendChild(v);
       return;
     }

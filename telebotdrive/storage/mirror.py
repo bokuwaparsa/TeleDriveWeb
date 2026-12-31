@@ -13,6 +13,7 @@ unpin the previous one and pin the new one.
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 from ..bot.client import TelegramClient
@@ -80,6 +81,28 @@ class IndexMirror:
             except Exception as exc:
                 log.warning("index mirror push failed: %s", exc)
 
+    # ------------------------------------------------------------ sync state
+    @staticmethod
+    def _dump_stamp(data: dict) -> str:
+        """Identity of a pinned dump. New dumps carry a unique saved_at;
+        old dumps without it fall back to their version number."""
+        return str(data.get("saved_at") or
+                   f"legacy-v{data.get('index_version', 0)}")
+
+    def has_local_changes(self) -> bool:
+        """True when the local index changed since the last push/adopt."""
+        base = self.index.get_meta("mirror_local_version")
+        if not base:
+            return False  # no baseline yet (upgraded db)
+        return base != str(self.index.index_version)
+
+    def mark_adopted(self, data: dict) -> None:
+        """Baseline the local index as equal to the pinned dump ``data``."""
+        self._pushed_version = self.index.index_version
+        self.index.set_meta("mirror_local_version",
+                            str(self.index.index_version))
+        self.index.set_meta("mirror_saved_at", self._dump_stamp(data))
+
     # ------------------------------------------------------------------ push
     async def push(self) -> Optional[int]:
         """Upload the current index as a pinned message. Returns message id."""
@@ -88,7 +111,11 @@ class IndexMirror:
         version = self.index.index_version
         if version == self._pushed_version:
             return self.index.get_meta("mirror_message_id") or None
-        dump = json.dumps(self.index.serialize(), ensure_ascii=False,
+        obj = self.index.serialize()
+        saved_at = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ")
+        obj["saved_at"] = saved_at
+        dump = json.dumps(obj, ensure_ascii=False,
                           separators=(",", ":")).encode("utf-8")
 
         async def _iter():
@@ -102,6 +129,8 @@ class IndexMirror:
         await self.client.pin_chat_message(self.chat_id,
                                            msg["message_id"])
         self.index.set_meta("mirror_message_id", str(msg["message_id"]))
+        self.index.set_meta("mirror_local_version", str(version))
+        self.index.set_meta("mirror_saved_at", saved_at)
         self._pushed_version = version
         log.info("index mirror pinned (message %s, %d bytes, v%d)",
                  msg["message_id"], len(dump), version)
@@ -136,6 +165,6 @@ class IndexMirror:
         if not data:
             raise MirrorError("no pinned index dump found in the channel")
         count = self.index.restore(data, backup=backup)
-        self._pushed_version = -1
+        self.mark_adopted(data)
         log.info("index restored from mirror: %d files", count)
         return count
